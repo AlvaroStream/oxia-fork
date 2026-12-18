@@ -104,11 +104,16 @@ func restoringShard(members ...*proto.DataServerIdentity) *proto.ShardMetadata {
 	}
 }
 
+// restoredNamespaceConfig is the configuration of the namespace of the shards
+// under restore: the restore waits for it.
+var restoredNamespaceConfig = &proto.Namespace{Name: constant.DefaultNamespace, InitialShardCount: 1, ReplicationFactor: 3}
+
 // newRestoringController stores the shard metadata and builds a controller
 // of the shard for restoreShard, without starting its event loop.
 func newRestoringController(t *testing.T, rpcProvider coordrpc.ControllerRPCProvider, stored *proto.ShardMetadata) (*controller, coordmetadata.Metadata) {
 	t.Helper()
-	metadata := newTestMetadata(t, memory.NewProvider(metadatacodec.ClusterStatusCodec, metadatacommon.WatchDisabled, ""), &proto.ClusterConfiguration{})
+	metadata := newTestMetadata(t, memory.NewProvider(metadatacodec.ClusterStatusCodec, metadatacommon.WatchDisabled, ""),
+		&proto.ClusterConfiguration{Namespaces: []*proto.Namespace{restoredNamespaceConfig}})
 	storeTestShardMetadata(t, metadata, constant.DefaultNamespace, 5, namespaceConfig, stored)
 	s := &controller{
 		namespace:     constant.DefaultNamespace,
@@ -231,7 +236,8 @@ func TestControllerRestoresTheShardBeforeItsFirstElection(t *testing.T) {
 		{State: proto.BackupJobState_BACKUP_JOB_STATE_FAILED, Error: "disk full"},
 		restoreResponse(proto.BackupJobState_BACKUP_JOB_STATE_DONE),
 	}}
-	metadata := newTestMetadata(t, memory.NewProvider(metadatacodec.ClusterStatusCodec, metadatacommon.WatchDisabled, ""), &proto.ClusterConfiguration{})
+	metadata := newTestMetadata(t, memory.NewProvider(metadatacodec.ClusterStatusCodec, metadatacommon.WatchDisabled, ""),
+		&proto.ClusterConfiguration{Namespaces: []*proto.Namespace{restoredNamespaceConfig}})
 	sc := newTestController(t, metadata, constant.DefaultNamespace, shard, namespaceConfig, restoringShard(s1),
 		newTestFeaturesSupplier().supply, provider, DefaultPeriodicTasksInterval)
 	t.Cleanup(func() { assert.NoError(t, sc.Close()) })
@@ -244,4 +250,39 @@ func TestControllerRestoresTheShardBeforeItsFirstElection(t *testing.T) {
 	}, 10*time.Second, 10*time.Millisecond)
 	assertShardLeader(t, metadata, constant.DefaultNamespace, shard, s1)
 	assert.Len(t, provider.recorded(), 2, "the failed installation is retried")
+}
+
+// A restore creates the status of the namespace before its configuration, and
+// the retry that completes an interrupted restore only recognises a status
+// whose shards still carry their mark. The shard must therefore keep its mark,
+// and leave the members alone, until the namespace is configured.
+func TestControllerRestoreShardWaitsForTheNamespaceToBeConfigured(t *testing.T) {
+	s1 := &proto.DataServerIdentity{Name: new("s1"), Public: "s1:9091", Internal: "s1:8191"}
+	provider := &restoreRPCProvider{RpcProvider: rpctest.NewRpcProvider(), responses: []*proto.RestoreShardResponse{
+		restoreResponse(proto.BackupJobState_BACKUP_JOB_STATE_DONE),
+	}}
+	shardMeta := restoringShard(s1)
+	// The configuration holds another namespace only
+	metadata := newTestMetadata(t, memory.NewProvider(metadatacodec.ClusterStatusCodec, metadatacommon.WatchDisabled, ""),
+		&proto.ClusterConfiguration{Namespaces: []*proto.Namespace{{Name: "other", InitialShardCount: 1, ReplicationFactor: 1}}})
+	storeTestShardMetadata(t, metadata, constant.DefaultNamespace, 5, namespaceConfig, shardMeta)
+	s := &controller{
+		namespace:     constant.DefaultNamespace,
+		shard:         5,
+		metadataStore: metadata,
+		rpc:           provider,
+		logger:        slog.Default(),
+	}
+	s.ctx, s.ctxCancel = context.WithCancel(context.Background())
+	t.Cleanup(s.ctxCancel)
+
+	err := s.restoreShard(shardMeta)
+	require.ErrorIs(t, err, ErrRestoreWaitsForConfiguration)
+	assert.Empty(t, provider.recorded(), "no member installs the backup yet")
+	assert.NotNil(t, requireShardMetadata(t, metadata, constant.DefaultNamespace, 5).GetRestore(), "the mark stays")
+
+	// Once the restore request has written the configuration, the shard restores
+	require.NoError(t, metadata.CreateNamespace(restoredNamespaceConfig))
+	require.NoError(t, s.restoreShard(shardMeta))
+	assert.Nil(t, requireShardMetadata(t, metadata, constant.DefaultNamespace, 5).GetRestore())
 }

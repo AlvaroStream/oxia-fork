@@ -40,6 +40,10 @@ const restorePollInterval = time.Second
 var ErrRestoreUnsupported = fmt.Errorf("%w: the RPC provider has no backup service: the shard cannot be restored",
 	oxiaerrs.ErrNotImplemented)
 
+// ErrRestoreWaitsForConfiguration is returned by a restore that cannot start
+// yet: its namespace is not in the cluster configuration.
+var ErrRestoreWaitsForConfiguration = fmt.Errorf("%w: the namespace is not configured yet", oxiaerrs.ErrNotFound)
+
 // restoreShard has every member of the ensemble install the backup the
 // shard metadata names, then clears the mark. A failure is returned for the
 // caller to retry the whole restore: a data server starts a new
@@ -48,6 +52,16 @@ func (s *controller) restoreShard(shardMeta *proto.ShardMetadata) error {
 	backupRPC, ok := s.rpc.(rpc.BackupProvider)
 	if !ok {
 		return ErrRestoreUnsupported
+	}
+	// The request of the restore writes the status of the namespace, then its
+	// configuration. Until the configuration is there the shard keeps its
+	// mark and leaves its members alone: the mark is what lets the request be
+	// repeated to complete an interrupted restore, and what keeps the
+	// reconciler from deleting a namespace that is not configured.
+	if _, configured, err := s.metadataStore.GetNamespace(s.namespace); err != nil {
+		return fmt.Errorf("check the configuration of the namespace: %w", err)
+	} else if !configured {
+		return ErrRestoreWaitsForConfiguration
 	}
 	restore := shardMeta.GetRestore()
 	s.logger.Info("Restoring the shard from a backup", slog.String("backup-id", restore.GetBackupId()),
